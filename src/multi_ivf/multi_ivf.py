@@ -21,21 +21,11 @@ class MultiIVF:
         Batch size used during faiss flat index search.
     n_init : int, default=1
         Number of KMeans initializations.
-    n_iters_finish : int, default=0
-        Number of additional exact K-means refinement iterations (via `_exact_kmeans`)
-        applied after Faiss K-means training. If 0, this refinement step is skipped.
-    tol : float, default=1e-5
-        Convergence tolerance used only by the exact K-means refinement step
-        (`_exact_kmeans`), i.e. only when n_iters_finish > 0. Faiss itself has
-        no tol parameter; this is unrelated to Faiss's KMeans convergence.
-    use_mean_centering : bool, default=False
-        Whether to apply mean centering to the vectors.
-    normalize : bool, default=True
-            Whether to L2-normalize input vectors via faiss.normalize_L2 during train/assign/search.
+    sperical : bool, default=True
+            Whether to apply L2-normalize to centroids during training.
     copy : bool, default=True
         Whether array-mutating operations (validation, normalization, mean centering)
-        copy the input first rather than modifying it in place. Must not be False when
-        use_mean_centering=True (enforced by the ValueError at the top of __init__).
+        copy the input first rather than modifying it in place. 
     gpu_id : int | None, default=None
         GPU device ID. If None, CPU is used.
     max_seed : int, default=99999
@@ -53,18 +43,13 @@ class MultiIVF:
             max_points_per_centroid:int=256,
             flat_search_batch_size:int=8192,
             n_init:int=1, 
-            n_iters_finish:int=0, 
-            tol:float=1e-5, 
-            use_mean_centering:bool=True, 
-            normalize:bool=True,
+            spherical:bool=True,
             copy:bool=True,
             gpu_id:int=None,
             max_seed:int=99999, 
             random_state:int=432, 
             tqdm_disable:bool=True,
         ):
-        if copy == False and use_mean_centering == True:
-            raise ValueError("copy=False cannot be used together with use_mean_centering=True because mean centering modifies the input data in-place and irreversibly. Please set use_mean_centering=False and provide data that has already been mean-centered.")
 
         self.n_clusters = n_clusters
         self.n_ensembles = n_ensembles
@@ -72,19 +57,16 @@ class MultiIVF:
         self.max_points_per_centroid = max_points_per_centroid
         self.flat_search_batch_size = flat_search_batch_size
         self.n_init = n_init
-        self.n_iters_finish = n_iters_finish
-        self.tol = tol
-        self.use_mean_centering = use_mean_centering
         self.max_seed = max_seed
         self.gpu_id = gpu_id
         self.random_state = random_state
         self.tqdm_disable = tqdm_disable
+        self.spherical = spherical
         self.copy = copy
-        self.normalize = normalize
+
         # parameters filled after `train`
         self.cluster_centers_ = None
         self.gpu_res_ = None
-        self.mean_centers_ = None
 
         if not self.is_gpu_available():
             self.gpu_id = None
@@ -117,7 +99,6 @@ class MultiIVF:
 
     def __setstate__(self, state: dict):
         attr_renames = {
-            "mean": "mean_centers_",
             "n_seeds": "n_ensembles",
             "sample_size": "max_points_per_centroid",
             "batch_size": "flat_search_batch_size",
@@ -135,6 +116,12 @@ class MultiIVF:
     ########################################
     # helpers
     ########################################
+    def _build_concat(self):
+        self.ensemble_labels_ = list(self.cluster_centers_.keys())
+        mats = [self.cluster_centers_[label] for label in self.ensemble_labels_]
+        self.all_centroids_ = np.ascontiguousarray(np.vstack(mats))
+
+        
     def _iter_batches(self, X: np.ndarray, batch_size: int):
         n = X.shape[0]
         for start in range(0, n, batch_size):
@@ -178,29 +165,6 @@ class MultiIVF:
         return X
 
     
-    def _exec_mean_centering(self, X: np.ndarray) -> np.ndarray:
-        if self.mean_centers_ is None:
-            return X
-        
-        if self.copy:
-            X = X - self.mean_centers_
-        else:
-            X -= self.mean_centers_
-
-        X = self._exec_normalize(X)
-
-        return X
-    
-
-    def _exec_normalize(self, X: np.ndarray) -> np.ndarray:
-        if self.copy:
-            X = X.copy()
-
-        faiss.normalize_L2(X)
-
-        return X
-
-
     def is_trained(self):
         if self.cluster_centers_ is None:
             return False
@@ -230,7 +194,7 @@ class MultiIVF:
             n_clusters,
             niter=max_iter,
             nredo=nredo if init_centroids is None else 1,
-            spherical=True,
+            spherical=self.spherical,
             verbose=False,
             seed=seed,
             max_points_per_centroid=max_points_per_centroid,
@@ -242,80 +206,14 @@ class MultiIVF:
         return centroids
 
 
-    def _exact_kmeans(
-        self,
-        X: np.ndarray,
-        centroids: np.ndarray | None,
-        batch_size: int = 8192,
-        n_iters: int = 3,
-        tol: float = 1e-4,
-        seed: int = 0,
-    ):
-        if n_iters <= 0:
-            raise ValueError("n_iters must be larger than 0.")
-        
-        rng = np.random.default_rng(seed)
-
-        if centroids is None:
-            if self.n_clusters is None:
-                raise ValueError("n_clusters is required when centroids is None")
-            idx = rng.choice(X.shape[0], size=self.n_clusters, replace=False)
-            cent = np.asarray(X[idx], dtype=np.float32, order="C")
-        else:
-            cent = np.asarray(centroids, dtype=np.float32, order="C")
-
-        if self.normalize:
-            faiss.normalize_L2(cent)
-
-        K, D = cent.shape
-        index = self._generate_faiss_flat_index(D)
-
-        for _ in tqdm(range(n_iters), desc=f"iter 0/{n_iters}", disable=self.tqdm_disable):
-            sums = np.zeros((K, D), dtype=np.float64)
-            counts = np.zeros((K,), dtype=np.int64)
-            index.reset()
-            index.add(cent)
-
-            all_labels = []
-            for _, X_chunk in self._iter_batches(X, batch_size):
-                _, labels = index.search(X_chunk, 1)
-                labels = labels.reshape(-1)
-                all_labels.append(labels)
-
-                np.add.at(counts, labels, 1)
-                np.add.at(sums, labels, X_chunk.astype(np.float64))
-
-            new_cent = cent.copy()
-            nonzero = counts > 0
-            if np.any(nonzero):
-                new_cent[nonzero] = (sums[nonzero] / counts[nonzero, None]).astype(np.float32)
-
-            if np.any(~nonzero):
-                m = int((~nonzero).sum())
-                repl = rng.integers(0, cent.shape[0], size=m)
-                new_cent[~nonzero] = cent[repl]
-
-            if self.normalize:
-                faiss.normalize_L2(new_cent)
-
-            shift = np.max(np.linalg.norm(cent - new_cent, axis=1))
-            cent = new_cent
-            if shift < tol:
-                break
-
-        all_labels = np.concatenate(all_labels)
-        return cent, all_labels
-
-
     def train(self, X:np.ndarray, init_centroids_list:list=None):
+        """
+        Train K-means clusters.
+        Args:
+            X: Embeddings used to train the clusters.
+            init_centroids_list: 
+        """
         X = self._validate_input_array(X)
-
-        if self.normalize:
-            X = self._exec_normalize(X)
-
-        if self.use_mean_centering:
-            self.mean_centers_ = X.mean(axis=0).astype(np.float32)
-            X = self._exec_mean_centering(X)
 
         cluster_centers_ = {}
         base_rng = np.random.RandomState(self.random_state)
@@ -339,23 +237,23 @@ class MultiIVF:
                 init_centroids=init_centroids
             )
         
-            if self.n_iters_finish:
-                print(f"Refining {self.n_iters_finish} times")
-                centroids, _ = self._exact_kmeans(
-                    X=X,
-                    centroids=centroids,
-                    batch_size=self.flat_search_batch_size,
-                    n_iters=self.n_iters_finish,
-                    tol=self.tol,
-                    seed=ensemble_seed,
-                )
-
             cluster_centers_[ensemble_seed] = centroids
 
         self.cluster_centers_ = cluster_centers_
+        self._build_concat()
 
 
-    def _assign_once(self, X:np.ndarray, centroids:np.ndarray, assign_margin: float | None, n_assignments: int | None) -> list[list[int]]:
+    def _assign_to_ensemble(self, X:np.ndarray, centroids:np.ndarray, assign_margin: float | None, n_assignments: int | None) -> list[list[int]]:
+        """
+        Assign each vector to cluster(s) within one ensemble based on similarity.
+        
+        Args:
+        Returns:
+            X: Embeddings to assign to cluster(s).
+            centroids: Cluster centroids within the ensemble.
+            assign_margin: Maximum allowed similarity difference from the most similar centroid.
+            n_assignments: Number of top-similar centroids to assign.
+        """
         if centroids.dtype != np.float32:
             raise ValueError("centroids.dtype must be np.float32")
         if X.dtype != np.float32:
@@ -374,9 +272,6 @@ class MultiIVF:
             search_topk = n_assignments
 
         for i, X_chunk in self._iter_batches(X, self.flat_search_batch_size):
-            if self.use_mean_centering:
-                X_chunk = self._exec_mean_centering(X_chunk)
-
             d_chunk, l_chunk = index.search(X_chunk, search_topk)
 
             for r in range(len(l_chunk)):
@@ -394,10 +289,15 @@ class MultiIVF:
     def assign(self, X:np.ndarray, assign_margin:float=0.1, n_assignments:int=None) -> list[dict[int, list[int]]]:
         """
         Assign cluster labels for each embedding data
+        
+        Args:
+            X: Embeddings to assign ensemble and cluster label(s)
+            assign_margin: Maximum allowed similarity difference from the most similar centroid
+            n_assignments: Number of top-similar centroids to assign
+        Returns:
+
         """
         X = self._validate_input_array(X)
-        if self.normalize:
-            X = self._exec_normalize(X)
 
         if n_assignments is not None and n_assignments > self.n_clusters:
             raise ValueError("n_assignments > n_clusters")
@@ -411,127 +311,94 @@ class MultiIVF:
 
         for ensemble_label, centroids in tqdm(
             self.cluster_centers_.items(),
-            desc="Assigning vectors to clusters...",
+            desc="Assigning embeddings to clusters...",
             disable=self.tqdm_disable,
         ):
-            cluster_ids_per_vector  = self._assign_once(X, centroids, assign_margin, n_assignments)
-            for i, cluster_ids in enumerate(cluster_ids_per_vector):
+            cluster_ids_per_emb  = self._assign_to_ensemble(X, centroids, assign_margin, n_assignments)
+            for i, cluster_ids in enumerate(cluster_ids_per_emb):
                 assignments[i][ensemble_label] = cluster_ids
 
         return assignments
 
 
-    def _choose_ensemble_by_mean_distance(self, query:np.ndarray, n_probe:int, use_weighted_mean=False) -> tuple[int, np.ndarray]:
+    def _choose_ensemble_by_mean_similarity(self, query: np.ndarray, n_probe: int) -> tuple[int, int]:
         """
-        Select the seed (cluster group) whose top-`n_probe` centroids have the
-        highest mean similarity to the query, and return that seed along with
-        the similarity scores of all its centroids.
+        Select the ensemble whose top-`n_probe` centroids have the highest
+        mean similarity to the query, and return its label along with the
+        similarity scores of all its centroids.
+
+        Args: 
+            query: Query embedding
+            n_probe: Number of clusters to probe
+        Returns:
+            A tuple of (ensemble label, set of centroid labels).
         """
-        best_score = None
-        best_ensemble_label = None
-        best_sims = None
+        k = min(n_probe, self.n_clusters)
+        if k <= 0:
+            raise ValueError("n_probe must be larger than 0")
 
-        for ensemble_label, centroids in self.cluster_centers_.items():
-            sims = centroids.dot(query)
-            k = min(n_probe, centroids.shape[0])
+        sims = self.all_centroids_.dot(query)
+        sims = sims.reshape(len(self.ensemble_labels_), self.n_clusters)
 
-            if k <= 0:
-                raise ValueError("n_probe must be larger than 0")
-            
-            idx = np.argpartition(-sims, k - 1)[:k]
-            top_idx = idx[np.argsort(-sims[idx])]
-            top_sims = sims[top_idx]
+        if k < self.n_clusters:
+            top = np.partition(sims, self.n_clusters - k, axis=1)[:, self.n_clusters - k:]
+        else:
+            top = sims
+        best_i = int(top.mean(axis=1).argmax())
+        top_cluster_idxs = np.argpartition(-sims[best_i], n_probe - 1)[:n_probe]
 
-            if use_weighted_mean:
-                # rank = 1, 2, ..., k
-                weights = 1.0 / np.arange(1, k + 1)
-                score = float(np.average(top_sims, weights=weights))
-            else:
-                score = float(top_sims.mean())
-                
-            if best_score is None or score > best_score:
-                best_score = score
-                best_ensemble_label = ensemble_label
-                best_sims = sims
-
-        return best_ensemble_label, best_sims
+        return self.ensemble_labels_[best_i], top_cluster_idxs
 
 
-    def _choose_ensembles_by_mean_distance(
-        self, query:np.ndarray, n_probe:int
-    ) -> tuple[list[tuple[int, int]], np.ndarray]:
+    def _choose_ensembles_by_similarity(self, query: np.ndarray, n_probe: int) -> list[tuple[int, list[int]]]:
         """
-        Select the top-`n_probe` centroids across all ensembles based on
-        rank-weighted similarity, and return their ensemble/centroid labels
-        along with their similarity scores.
+        Select the top-`n_probe` centroids across all ensembles by similarity
+        and return them grouped by ensemble label.
+
+        Args: 
+            query: Query embedding
+            n_probe: Number of clusters to probe
+        Returns:
+            A list of (ensemble label, set of centroid labels).
         """
         if n_probe <= 0:
             raise ValueError("n_probe must be larger than 0")
 
-        candidates = []
+        sims = self.all_centroids_.dot(query)
 
-        for ensemble_label, centroids in self.cluster_centers_.items():
-            sims = centroids.dot(query)
-
-            k = min(n_probe, centroids.shape[0])
-            if k <= 0:
-                continue
-
-            # Select the top-k within this ensemble
-            idx = np.argpartition(-sims, k - 1)[:k]
-
-            # In descending order of similarity
-            top_idx = idx[np.argsort(-sims[idx])]
-            top_sims = sims[top_idx]
-
-            # rank = 1, 2, ..., k
-            weights = 1.0 / np.arange(1, k + 1)
-
-            # Assign a rank-weighted score to each centroid
-            weighted_scores = top_sims * weights
-
-            for centroid_idx, score, sim in zip(
-                top_idx, weighted_scores, top_sims
-            ):
-                candidates.append(
-                    (float(score), ensemble_label, int(centroid_idx), float(sim))
-                )
-
-        # Select across all ensembles in descending order of weighted score
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        selected = candidates[:n_probe]
+        total = sims.shape[0]
+        if n_probe < total:
+            selected = np.argpartition(-sims, n_probe - 1)[:n_probe]
+        else:
+            selected = np.arange(total)
 
         labels = {}
-        for _, ensemble_label, centroid_idx, _ in selected:
-            if ensemble_label in labels:
-                labels[ensemble_label].add(centroid_idx)
-            else:
-                labels[ensemble_label] = set([centroid_idx])
-        labels = tuple(labels.items())
+        for row in selected:
+            p = row // self.n_clusters
+            cidx = row % self.n_clusters
+            labels.setdefault(self.ensemble_labels_[p], set()).add(cidx)
 
-        similarities = np.array(
-            [sim for _, _, _, sim in selected],
-            dtype=np.float32,
-        )
-
-        return labels, similarities
+        return list(labels.items())
 
     
     def search(self, 
                query:np.ndarray,
                n_probe: int = 1, 
                ensemble_selection_method: Literal[
-                   "mean",
-                   "weighted_mean",
-                   "full_weighted_mean",
-               ] | None = "weighted_mean",
+                   "partition",
+                   "global"
+               ] | None = "partition",
     ) -> tuple[int, list[int]] | list[tuple[int, list[int]]]:
         """
         Find the best-matching ensemble label for `query` and return the indices of its
         top-`n_probe` nearest centroid labels within that ensemble label.
 
+        Args:
+            query: Query embedding
+            n_probe: Number of clusters to probe
+            ensemble_selection_method: Strategy for selecting/combining cluster search results across all ensembles.
         Returns:
-            A tuple of (ensemble label, set of centroid labels).
+            A tuple | list of (ensemble label, set of centroid labels).
         """
 
         if not (query.ndim == 1 or (query.ndim == 2 and query.shape[1] == 1)):
@@ -539,23 +406,11 @@ class MultiIVF:
         
         query = np.ascontiguousarray(query.reshape(1, -1), dtype=np.float32)
         n_probe = min(n_probe, self.n_clusters)
-
-        if self.use_mean_centering:
-            query = self._exec_mean_centering(query)
-        if self.normalize:
-            faiss.normalize_L2(query)
-
         query = query.reshape(-1)
 
-        if ensemble_selection_method == "full_weighted_mean":
-            best_ensemble_labels, _ = self._choose_ensembles_by_mean_distance(query, n_probe)
-            return best_ensemble_labels
-        elif ensemble_selection_method == "weighted_mean":
-            best_ensemble_labels, best_sims = self._choose_ensemble_by_mean_distance(query, n_probe, use_weighted_mean=True)
-        elif ensemble_selection_method == "mean":
-            best_ensemble_labels, best_sims = self._choose_ensemble_by_mean_distance(query, n_probe)
+        if ensemble_selection_method == "global":
+            return self._choose_ensembles_by_similarity(query, n_probe)
         else:
-            best_ensemble_labels, best_sims = self._choose_ensemble_by_mean_distance(query, n_probe, use_weighted_mean=True)
+            best_ensemble_labels, top_cluster_ids = self._choose_ensemble_by_mean_similarity(query, n_probe)
 
-        nearest_labels = np.argpartition(-best_sims, n_probe - 1)[:n_probe]
-        return best_ensemble_labels, set(nearest_labels)
+        return best_ensemble_labels, set(top_cluster_ids)
