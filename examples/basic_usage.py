@@ -39,7 +39,7 @@ df = df.sample(frac=1, random_state=42).reset_index(drop=True)
 #############################
 # Split dataset
 #############################
-train_end = len(df) - 5 
+train_end = len(df) - 5
 
 df_train = df.iloc[:train_end]
 df_query = df.iloc[train_end:]
@@ -52,16 +52,14 @@ X_query  = np.stack(df_query.embedding.values)
 #############################
 # train mIVF
 print("Training MultiIVF...")
-n_ensembles = 10
+n_ensembles = 5
 N = X_train.shape[0]
-n_clusters = int(N / 100)
+n_clusters = int(N ** 0.5)
 
 mivf = MultiIVF(
-    n_clusters=n_clusters, 
-    n_ensembles=n_ensembles, 
-    use_mean_centering=True,
-    tqdm_disable=False,
-    gpu_id=0
+        n_clusters=n_clusters, 
+        n_ensembles=n_ensembles, 
+        gpu_id=0
     )
 
 mivf.train(X_train)
@@ -100,7 +98,7 @@ for i, query in enumerate(X_query):
     gt_top_k_texts = [row["text"] for _, row in df_train.iloc[gt_idxs[0]].iterrows()]
 
     # ANN search
-    q_ensemble, q_labels = mivf.search(query, n_probe=n_probe, ensemble_selection_method="top1")
+    q_ensemble, q_labels = mivf.search(query, n_probe=n_probe, ensemble_selection_method="partition")
     candidate_idxs = set()
     for idx, assignment in enumerate(assignments):
         t_labels = assignment.get(q_ensemble)
