@@ -5,7 +5,7 @@ from typing import Literal
 
 class MultiIVF:
     """
-    Enhanced IVF index with support for multi-cluster, multi-assign, multi-probe search strategies, and mean centering.
+    Enhanced IVF index with support for multi-cluster, multi-assign, multi-probe search strategies.
 
     Parameters
     ----------
@@ -15,16 +15,16 @@ class MultiIVF:
         Number of ensembles.
     max_iter : int, default=20
         Maximum number of KMeans iterations.
-    max_points_per_centroid : int, default=100
+    max_points_per_centroid : int, default=256
         Number of samples used for Faiss KMeans training.
     flat_search_batch_size : int, default=8192
         Batch size used during faiss flat index search.
     n_init : int, default=1
         Number of KMeans initializations.
-    sperical : bool, default=True
+    spherical : bool, default=True
             Whether to apply L2-normalize to centroids during training.
     copy : bool, default=True
-        Whether array-mutating operations (validation, normalization, mean centering)
+        Whether array-mutating operations (validation, normalization)
         copy the input first rather than modifying it in place. 
     gpu_id : int | None, default=None
         GPU device ID. If None, CPU is used.
@@ -93,7 +93,7 @@ class MultiIVF:
         # Exclude environmet dependent variables from joblib dump
         state = self.__dict__.copy()
         state.pop("gpu_id", None)
-        state.pop("gpu_res", None)
+        state.pop("gpu_res_", None)
         return state
 
 
@@ -137,7 +137,7 @@ class MultiIVF:
             self.gpu_res_ = faiss.StandardGpuResources()
 
         cpu_index = faiss.IndexFlatIP(dim)
-        index = faiss.index_cpu_to_gpu(self.gpu_res_, 0, cpu_index)
+        index = faiss.index_cpu_to_gpu(self.gpu_res_, self.gpu_id, cpu_index)
         return index
 
 
@@ -217,13 +217,15 @@ class MultiIVF:
 
         cluster_centers_ = {}
         base_rng = np.random.RandomState(self.random_state)
-        for ensemble_seed in tqdm(base_rng.randint(0, self.max_seed, size=self.n_ensembles), desc="Calculating K-means centroids...", disable=self.tqdm_disable):
+        ensemble_seeds = base_rng.randint(0, self.max_seed, size=self.n_ensembles)
+        # ensemble_seeds = base_rng.choice(self.max_seed, size=self.n_ensembles, replace=False)
+        for ensemble_seed in tqdm(ensemble_seeds, desc="Calculating K-means centroids...", disable=self.tqdm_disable):
             ensemble_seed = int(ensemble_seed)
             random.seed(ensemble_seed)
             np.random.seed(ensemble_seed)
 
             init_centroids = None
-            if init_centroids_list is not None:
+            if init_centroids_list is not None and len(init_centroids_list) >= len(cluster_centers_):
                 centroids_idx = min(len(cluster_centers_), len(init_centroids_list) - 1)
                 init_centroids = init_centroids_list[centroids_idx]
 
@@ -243,7 +245,7 @@ class MultiIVF:
         self._build_concat()
 
 
-    def _assign_to_ensemble(self, X:np.ndarray, centroids:np.ndarray, assign_margin: float | None, n_assignments: int | None) -> list[list[int]]:
+    def _assign_to_clusters(self, X:np.ndarray, centroids:np.ndarray, assign_margin: float | None, n_assignments: int | None) -> list[list[int]]:
         """
         Assign each vector to cluster(s) within one ensemble based on similarity.
         
@@ -286,7 +288,7 @@ class MultiIVF:
         return list(labels)
     
 
-    def assign(self, X:np.ndarray, assign_margin:float=0.1, n_assignments:int=None) -> list[dict[int, list[int]]]:
+    def assign(self, X:np.ndarray, assign_margin:float=0.1, n_assignments:int=None) -> list[dict[int, np.ndarray]]:
         """
         Assign cluster labels for each embedding data
         
@@ -314,14 +316,14 @@ class MultiIVF:
             desc="Assigning embeddings to clusters...",
             disable=self.tqdm_disable,
         ):
-            cluster_ids_per_emb  = self._assign_to_ensemble(X, centroids, assign_margin, n_assignments)
-            for i, cluster_ids in enumerate(cluster_ids_per_emb):
+            cluster_ids_per_vec  = self._assign_to_clusters(X, centroids, assign_margin, n_assignments)
+            for i, cluster_ids in enumerate(cluster_ids_per_vec):
                 assignments[i][ensemble_label] = cluster_ids
 
         return assignments
 
 
-    def _choose_ensemble_by_mean_similarity(self, query: np.ndarray, n_probe: int) -> tuple[int, int]:
+    def _choose_ensemble_by_mean_similarity(self, query: np.ndarray, n_probe: int) -> tuple[int, np.ndarray]:
         """
         Select the ensemble whose top-`n_probe` centroids have the highest
         mean similarity to the query, and return its label along with the
@@ -388,7 +390,7 @@ class MultiIVF:
                    "partition",
                    "global"
                ] | None = "partition",
-    ) -> tuple[int, list[int]] | list[tuple[int, list[int]]]:
+    ) -> tuple[int, set[int]] | list[tuple[int, set[int]]]:
         """
         Find the best-matching ensemble label for `query` and return the indices of its
         top-`n_probe` nearest centroid labels within that ensemble label.
@@ -401,7 +403,7 @@ class MultiIVF:
             A tuple | list of (ensemble label, set of centroid labels).
         """
 
-        if not (query.ndim == 1 or (query.ndim == 2 and query.shape[1] == 1)):
+        if not (query.ndim == 1 or (query.ndim == 2 and (query.shape[0] == 1 or query.shape[1] == 1))):
             raise ValueError("")
         
         query = np.ascontiguousarray(query.reshape(1, -1), dtype=np.float32)
