@@ -288,7 +288,7 @@ class MultiIVF:
         return list(labels)
     
 
-    def assign(self, X:np.ndarray, assign_margin:float=0.1, n_assignments:int=None) -> list[dict[int, np.ndarray]]:
+    def assign(self, X:np.ndarray, n_assignments:int, assign_margin:float=1.0) -> list[dict[int, np.ndarray]]:
         """
         Assign cluster labels for each embedding data
         
