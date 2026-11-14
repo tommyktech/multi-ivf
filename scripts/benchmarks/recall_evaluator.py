@@ -174,7 +174,7 @@ class RecallEvaluator:
             self.gpu_res_ = faiss.StandardGpuResources()
 
         cpu_index = faiss.IndexFlatIP(dimension)
-        index = faiss.index_cpu_to_gpu(self.gpu_res_, 0, cpu_index)
+        index = faiss.index_cpu_to_gpu(self.gpu_res_, self.gpu_id, cpu_index)
         return index
     
   
