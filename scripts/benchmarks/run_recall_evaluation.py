@@ -42,7 +42,7 @@ ap.add_argument("--assign_margin", required=False, type=float, default=0.1, meta
 ap.add_argument("--n_assignments", required=False, type=int, default=100, metavar="NUMBER_OF_ASSIGNMENTS", help="Number of assigning clusters when indexing a vector.")
 ap.add_argument("--ensemble_selection_method", required=False, type=str, default=None, metavar="ENSEMBLE_SELECTION_METHOD", choices=["partition","global"], help="Selection method within the ensemble")
 ap.add_argument("--measure_knn_time", required=False, metavar="MEASURE_KNN_TIME", type=str2bool, default=False, help="Whether to measure KNN search time.")
-ap.add_argument("--warmup_iterations", required=False, type=int, default=50, metavar="WARMUP_ITERATIONS", help="TODO")
+ap.add_argument("--warmup_iterations", required=False, type=int, default=50, metavar="WARMUP_ITERATIONS", help="Number of initial queries excluded from latency measurement.")
 
 
 
@@ -51,24 +51,23 @@ ap.add_argument("--n_probe",         required=False, type=int, default=5, metava
 
 # Values for `recall_evaluator.find_optimal_n_probe`
 ap.add_argument("--target_recall",   required=False, type=float, default=None, metavar="TARGET_RECALL", help="Target recall value to search for via optimal n_probe search. If set, min_probe and max_probe must also be set, and n_probe is ignored.")
-ap.add_argument("--target_recall_margin",   required=False, type=float, default=0.02, metavar="TARGET_RECALL_MARGIN", help="TODO")
+ap.add_argument("--target_recall_margin",   required=False, type=float, default=0.02, metavar="TARGET_RECALL_MARGIN", help="Maximum allowed difference between achieved recall and target recall.")
 ap.add_argument("--recall_ks",       required=False, type=int,   nargs="+",    default=[1, 10, 100], metavar="K", help="List of k values at which to compute recall (e.g. recall@1, recall@10, recall@100).")
-ap.add_argument("--eval_recall_ks",  required=False, type=int,   nargs="+",    default=[10, 100],    metavar="eval_K", help="")# TODO
-# ap.add_argument("--eval_recall_k",   required=False, type=int,   default=10,   metavar="K", help="The k value (must be included in recall_ks) used to evaluate target_recall during optimal n_probe search.")
+ap.add_argument("--eval_recall_ks",  required=False, type=int,   nargs="+",    default=[10, 100],    metavar="eval_K", help="List of k values used to evaluate target recall during optimal n_probe search.")
 ap.add_argument("--min_probe",       required=False, type=int,   default=None, metavar="MIN_PROBE", help="Lower bound of n_probe value to search when finding the optimal n_probe for target_recall.")
 ap.add_argument("--max_probe",       required=False, type=int,   default=None, metavar="MAX_PROBE", help="Upper bound of n_probe value to search when finding the optimal n_probe for target_recall.")
 ap.add_argument("--init_probe",      required=False, type=int,   default=None, metavar="INIT_PROBE", help="Initial n_probe value to search when finding the optimal n_probe for target_recall.")
 
 # Early stopping parameters
 ap.add_argument("--use_early_stopping", required=False, metavar="USE_EARLY_STOPPING", type=str2bool, default=False, help="Whether to use early stopping.")
-ap.add_argument("--early_stopping_warmup_iters", required=False, type=int, default=300, help="")
-ap.add_argument("--early_stopping_rounds", required=False, type=int, default=50, help="")
-ap.add_argument("--early_stopping_delta", required=False, type=float, default=0.01, help="")
+ap.add_argument("--early_stopping_warmup_iters", required=False, type=int, default=300, help="Number of queries evaluated before starting early stopping.")
+ap.add_argument("--early_stopping_rounds", required=False, type=int, default=50, help="Number of consecutive queries outside the target recall range tolerated before stopping.")
+ap.add_argument("--early_stopping_delta", required=False, type=float, default=0.01, help="Allowed deviation from the early stopping target recall.")
 
 # Environment parameters
 ap.add_argument("--gpu_id",          required=False, type=int, default=None, metavar="GPU_ID", help="GPU parameter for faiss.")
 ap.add_argument("--n_threads",       required=False, type=int, default=None, metavar="N_THREADS", help="Number of threads used by numerical computing libraries (BLAS, OpenMP, Numba).")
-ap.add_argument("--n_eval_workers", required=False, type=int, default=1, metavar="N_EVAL_WORKERS", help="TODO")
+ap.add_argument("--n_eval_workers", required=False, type=int, default=1, metavar="N_EVAL_WORKERS", help="Maximum number of worker threads used for parallel query evaluation.")
 ap.add_argument("--use_local_lib", required=False, metavar="USE_LOCAL_LIB", type=str2bool, default=False, help="Whether to import MultiIVF from the local src directory instead of the installed package.")
 
 
