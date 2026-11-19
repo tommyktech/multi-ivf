@@ -83,9 +83,7 @@ The `n_probe` nearest centroids are selected in order of distance, and their cor
 <a name="toc-benchmarks"></a>
 ## <u>Benchmarks</u>
 
-See
-<a href="https://multi-ivf-docs.pages.dev/Multi-IVF-Benchmark" target="_blank" rel="noopener">Multi-IVF_Benchmark.md</a>
-for the detailed benchmark setup and results.
+See [Multi-IVF_Benchmark.md](https://multi-ivf-docs.pages.dev/Multi-IVF-Benchmark) for the detailed benchmark setup and results.
 
 ### Benchmark Setup
 - **Target recall:** Recall@10 = 0.95, Recall@100 = 0.95
