@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "multi-ivf"
 version = "0.1.3"
-description = "Enhanced IVF index with support for multi-assign, multi-probe search strategies, and mean centering."
+description = "Enhanced IVF index with support for multi-assign, multi-probe, and multi-index ensemble search strategies."
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
