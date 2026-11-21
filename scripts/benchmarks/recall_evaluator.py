@@ -1,10 +1,10 @@
 import time, faiss
-from collections import defaultdict
 import numpy as np
 from pathlib import Path
 from tqdm import tqdm
 from contextlib import contextmanager
 from typing import Literal
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 @contextmanager
 def measure(times, name):
@@ -61,7 +61,7 @@ class DatasetLoader:
         if self.train_size + self.test_size + self.query_size > N:
             raise ValueError(f"train_size + test_size + query_size too large. train_size:{self.train_size} test_size:{self.test_size} query_size:{self.query_size} N:{N}")
 
-        if self.random_state:
+        if self.random_state is not None:
             # shuffle
             rng = np.random.default_rng(self.random_state)
             X_raw_idx = rng.permutation(N)
@@ -134,8 +134,7 @@ class RecallEvaluator:
                  X:np.ndarray, 
                  X_query:np.ndarray, 
                  multi_ivf, 
-                 assign_margin:float,
-                 n_assignments:int,
+                 labels_to_idxs_dict,
                  eval_recall_k:int = 10,
                  recall_ks:list[int] = [1, 10],
                  gpu_id:int=None,
@@ -164,22 +163,8 @@ class RecallEvaluator:
         self.gpu_res_ = None
 
         recall_k_max = max(self.recall_ks)
-        self.ground_truth_idxs_, _ = self.knn_chunked(X, X_query, recall_k_max, tqdm_disable=tqdm_disable)
-        assignments = self.mivf.assign(X, n_assignments=n_assignments, assign_margin=assign_margin)
-
-        print("Restructuring cluster_assignments data ...")
-        self.labels_to_idxs_dict_ = defaultdict(lambda: defaultdict(list))
-        for i, assignment in enumerate(assignments):
-            for ensemble_label, cluster_labels in assignment.items():
-                sub_dict = self.labels_to_idxs_dict_[ensemble_label]
-                for label in cluster_labels:
-                    sub_dict[label].append(i)
-
-        # convert to numpy array
-        for ensemble_label, cluster_labels in self.labels_to_idxs_dict_.items():
-            for c in cluster_labels:
-                cluster_labels[c] = np.asarray(cluster_labels[c], dtype=np.int64)
-
+        self.ground_truth_idxs_, _ = self._knn_chunked(X, X_query, recall_k_max, tqdm_disable=tqdm_disable)
+        self.labels_to_idxs_dict_ = labels_to_idxs_dict
 
     def _get_faiss_flat_index(self, dimension):
         if self.gpu_id is None:
@@ -189,18 +174,18 @@ class RecallEvaluator:
             self.gpu_res_ = faiss.StandardGpuResources()
 
         cpu_index = faiss.IndexFlatIP(dimension)
-        index = faiss.index_cpu_to_gpu(self.gpu_res_, 0, cpu_index)
+        index = faiss.index_cpu_to_gpu(self.gpu_res_, self.gpu_id, cpu_index)
         return index
     
   
-    def knn(self, X_corpus, query, topk):
+    def _knn(self, X_corpus, query, topk):
         sc = X_corpus @ query
         top = np.argpartition(sc, -topk)[-topk:]
         order = np.argsort(-sc[top], kind="stable")
         return sc[top][order][None, :], top[order][None, :]
 
 
-    def knn_chunked(
+    def _knn_chunked(
         self,
         X_corpus:np.ndarray,
         X_query:np.ndarray,
@@ -271,7 +256,12 @@ class RecallEvaluator:
             early_stopping_rounds: Number of iterations to tolerate without meeting the early stopping target
             early_stopping_delta: Allowed difference from the early stopping target
         Returns:
-            (final_results, all_cluster_size_list, candidate_size_list, search_elapsed_times)
+            (recalls, candidate_sizes, ann_times, gather_times, knn_times)
+                recalls: Recall@k values for each evaluated query
+                candidate_sizes: Number of candidate vectors collected for each query
+                ann_times: ANN search times for each query
+                gather_times: Candidate collection times for each query
+                knn_times: Exact KNN search times for each query
         """
         if n_probe > self.mivf.n_clusters:
             raise ValueError("n_probe must be smaller than n_clusters. n_clusters=", self.mivf.n_clusters)
@@ -309,11 +299,10 @@ class RecallEvaluator:
         for i, query in enumerate(self.X_query):
             with measure(times, "ann"):
                 results = self.mivf.search(query, n_probe, ensemble_selection_method=ensemble_selection_method)
-
-            with measure(times, "gather"):
-                if ensemble_selection_method != "global":
+                if ensemble_selection_method not in ["global"]:
                     results = [results]
 
+            with measure(times, "gather"):
                 seen = np.zeros(self.X.shape[0], dtype=bool)
                 for ensemble_label, cluster_ids in results:
                     per_ensemble_data:dict = self.labels_to_idxs_dict_[ensemble_label]
@@ -325,24 +314,24 @@ class RecallEvaluator:
                         seen[arr] = True
 
                 seen_count = np.count_nonzero(seen)
+                
+                if measure_knn_time and seen_count > 0:
+                    candidate_idxs = np.flatnonzero(seen)
+                    sub_vectors = np.ascontiguousarray(self.X[candidate_idxs], dtype=np.float32)
 
-            topk_vectors = None
+            topk_vector_idxs = None
             with measure(times, "knn"):
-                if measure_knn_time:
-                    if seen_count > 0:
-                        sub_vectors = np.ascontiguousarray(self.X[seen], dtype=np.float32)
-                        query_vec = query.reshape(-1).astype(np.float32).copy()
-                        _, local_idx = self.knn(sub_vectors, query_vec, recall_k_max)
-                                            
-                        candidate_idxs = np.flatnonzero(seen)
-                        topk_vectors = candidate_idxs[local_idx[0]]
+                if measure_knn_time and seen_count > 0:
+                    query_vec = query.reshape(-1).astype(np.float32).copy()
+                    _, local_idx = self._knn(sub_vectors, query_vec, recall_k_max)
+                    topk_vector_idxs = candidate_idxs[local_idx[0]]
 
             # Calculate recall values
             recall_result = []
             for recall_k in self.recall_ks:
                 true_idxs  = self.ground_truth_idxs_[i][:recall_k]
-                if topk_vectors is not None:
-                    recall_at_k = np.intersect1d(true_idxs, topk_vectors, assume_unique=True).size / len(true_idxs)
+                if topk_vector_idxs is not None:
+                    recall_at_k = np.intersect1d(true_idxs, topk_vector_idxs[:recall_k], assume_unique=True).size / len(true_idxs)
                 else:
                     recall_at_k = np.count_nonzero(seen[true_idxs]) / len(true_idxs)
                 recall_result.append(recall_at_k)
@@ -371,6 +360,211 @@ class RecallEvaluator:
         return recalls, candidate_sizes, times['ann'], times['gather'], times['knn']
 
 
+
+    def evaluate_with_threads(
+        self,
+        n_probe: int,
+        ensemble_selection_method: Literal["partition", "global"] = "partition",
+        measure_knn_time: bool = False,
+        use_early_stopping: bool = False,
+        early_stopping_target: float = None,
+        early_stopping_warmup_iters: int = 300,
+        early_stopping_rounds: int = 50,
+        early_stopping_delta: float = 0.01,
+        n_workers: int = 2,
+    ) -> tuple[list, list, list, list, list]:
+        """
+        Evaluate recall@k, latency and candidate set sizes for a given n_probe using multiple worker threads.
+
+        Args:
+            n_probe: Number of clusters to probe
+            ensemble_selection_method: Strategy for selecting/combining cluster search results across all ensembles.
+            measure_knn_time: Whether to measure KNN search time
+            use_early_stopping: Whether to use early stopping based on the target recall
+            early_stopping_target: Early stopping objective recall value
+            early_stopping_warmup_iters: Number of completed queries before starting early stopping
+            early_stopping_rounds: Number of consecutive iterations to tolerate without meeting the early stopping target
+            early_stopping_delta: Allowed difference from the early stopping target
+            n_workers: Maximum number of worker threads used for parallel query evaluation
+
+        Returns:
+            (recalls, candidate_sizes, ann_times, gather_times, knn_times)
+                recalls: Recall@k values for each evaluated query
+                candidate_sizes: Number of candidate vectors collected for each query
+                ann_times: ANN search times for each query
+                gather_times: Candidate collection times for each query
+                knn_times: Exact KNN search times for each query
+        """
+        if n_probe > self.mivf.n_clusters:
+            raise ValueError(f"n_probe must not exceed n_clusters. n_clusters={self.mivf.n_clusters}")
+
+        if n_workers < 1:
+            raise ValueError("n_workers must be at least 1.")
+
+        recall_k_max = max(self.recall_ks)
+        eval_recall_index = self.recall_ks.index(self.eval_recall_k)
+
+        recalls = []
+        candidate_sizes = []
+        times = {"ann": [], "gather": [], "knn": []}
+        current_rounds = 0
+
+        def _print_progress(i: int) -> None:
+            line = f"{i:>9d} "
+
+            for k, r in zip(self.recall_ks, np.mean(recalls, axis=0)):
+                line += f"{r:>{8 + len(str(abs(k)))}.4f} "
+
+            line += f"{np.mean(candidate_sizes):>15.0f}  "
+
+            for name, values in times.items():
+                if not values:
+                    line += f"{'-':>{6 + len(name)}} "
+                else:
+                    line += f"{np.mean(values):>{6 + len(name)}.6f} "
+
+            print(line)
+
+        headers = [f"{'iteration':>9}"]
+        headers.extend([f"{f'recall@{k}':>{8 + len(str(abs(k)))}}" for k in self.recall_ks])
+        headers.extend([f"{'candidate_size':>15}", f"{'ann_time':>10}", f"{'gather_time':>12}", f"{'knn_time':>9}"])
+
+        header_str = " ".join(headers)
+        print(header_str)
+        print("-" * len(header_str))
+
+        def evaluate_one(item):
+            i, query = item
+            local_times = {"ann": [], "gather": [], "knn": []}
+
+            # Perform approximate nearest neighbor search.
+            with measure(local_times, "ann"):
+                results = self.mivf.search(query, n_probe, ensemble_selection_method=ensemble_selection_method)
+                if ensemble_selection_method != "global":
+                    results = [results]
+
+            # Collect candidate vector indices.
+            with measure(local_times, "gather"):
+                seen = np.zeros(self.X.shape[0], dtype=bool)
+
+                for ensemble_label, cluster_ids in results:
+                    per_ensemble_data = self.labels_to_idxs_dict_[ensemble_label]
+
+                    for cid in cluster_ids:
+                        arr = per_ensemble_data[cid]
+
+                        if arr.size > 0:
+                            seen[arr] = True
+
+                seen_count = np.count_nonzero(seen)
+
+                if measure_knn_time and seen_count > 0:
+                    candidate_idxs = np.flatnonzero(seen)
+                    sub_vectors = np.ascontiguousarray(self.X[candidate_idxs], dtype=np.float32)
+
+            # Optionally measure exact KNN search time.
+            topk_vector_idxs = None
+
+            with measure(local_times, "knn"):
+                if measure_knn_time and seen_count > 0:
+                    query_vec = query.reshape(-1).astype(np.float32).copy()
+                    _, local_idx = self._knn(sub_vectors, query_vec, recall_k_max)
+                    topk_vector_idxs = candidate_idxs[local_idx[0]]
+
+            # Calculate recall at each requested k.
+            recall_result = []
+
+            for recall_k in self.recall_ks:
+                true_idxs = self.ground_truth_idxs_[i][:recall_k]
+
+                if topk_vector_idxs is not None:
+                    recall_at_k = np.intersect1d(true_idxs, topk_vector_idxs[:recall_k], assume_unique=True).size / len(true_idxs)
+                else:
+                    recall_at_k = np.count_nonzero(seen[true_idxs]) / len(true_idxs)
+
+                recall_result.append(recall_at_k)
+
+            return (i, np.asarray(recall_result), seen_count, local_times)
+
+        # Submit only enough tasks to fill the worker pool.
+        items = iter(enumerate(self.X_query))
+        pending = set()
+
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            try:
+                for _ in range(min(n_workers, len(self.X_query))):
+                    try:
+                        item = next(items)
+                    except StopIteration:
+                        break
+
+                    pending.add(executor.submit(evaluate_one, item))
+
+                should_stop = False
+
+                while pending:
+                    # Process whichever tasks finish first.
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+
+                    for future in done:
+                        i, recall, seen_count, local_times = future.result()
+
+                        # Aggregate results in the parent thread.
+                        recalls.append(recall)
+                        candidate_sizes.append(seen_count)
+
+                        for name in times:
+                            times[name].extend(local_times[name])
+
+                        processed_count = len(recalls)
+
+                        # Evaluate the early stopping condition.
+                        if (use_early_stopping and early_stopping_target is not None and processed_count > early_stopping_warmup_iters):
+                            mean_recall = np.mean(recalls, axis=0)
+                            current_recall = mean_recall[eval_recall_index]
+
+                            if (
+                                early_stopping_target - early_stopping_delta
+                                < current_recall
+                                < early_stopping_target + early_stopping_delta
+                            ):
+                                current_rounds = 0
+                            else:
+                                current_rounds += 1
+
+                            if current_rounds > early_stopping_rounds:
+                                should_stop = True
+                                break
+
+                        # Print progress every 100 completed queries.
+                        if processed_count == 1 or (processed_count - 1) % 100 == 0:
+                            _print_progress(processed_count - 1)
+
+                        # Submit the next query after a task completes.
+                        try:
+                            next_item = next(items)
+                        except StopIteration:
+                            continue
+
+                        pending.add(executor.submit(evaluate_one, next_item))
+
+                    if should_stop:
+                        # Cancel tasks that have not started yet.
+                        for future in pending:
+                            future.cancel()
+                        break
+
+            finally:
+                # Attempt to cancel any remaining tasks.
+                for future in pending:
+                    future.cancel()
+
+        if recalls:
+            _print_progress(len(recalls) - 1)
+
+        return (recalls, candidate_sizes, times["ann"], times["gather"], times["knn"])
+
+
     def find_optimal_n_probe(
         self, 
         target_recall: float, 
@@ -378,13 +572,14 @@ class RecallEvaluator:
         max_probe: int = 30,
         init_probe: int = None, 
         ensemble_selection_method: Literal["partition","global"] = "partition",
-        warmup_iterations:int = 50,
         measure_knn_time:bool = False,
+        warmup_iterations:int = 50,
         use_early_stopping:bool=False,
         early_stopping_target:float=None,
         early_stopping_warmup_iters:int=300,
         early_stopping_rounds:int=50,
         early_stopping_delta:float=0.01,
+        n_eval_workers:int=1,
     ) -> tuple[int, float, int]:
 
         """
@@ -430,16 +625,16 @@ class RecallEvaluator:
             print("n_probe:", mid)
             print("="*15)
 
-            recalls, candidate_sizes, ann_times, gather_times, knn_times = self.evaluate(
+            recalls, candidate_sizes, ann_times, gather_times, knn_times = self.evaluate_with_threads(
                 n_probe=mid, 
                 ensemble_selection_method=ensemble_selection_method, 
                 measure_knn_time=measure_knn_time,
-                
                 use_early_stopping=use_early_stopping,
                 early_stopping_target=early_stopping_target,
                 early_stopping_warmup_iters=early_stopping_warmup_iters,
                 early_stopping_rounds=early_stopping_rounds,
                 early_stopping_delta=early_stopping_delta,
+                n_workers=n_eval_workers,
             )
 
             if len(recalls) == 0:
@@ -449,10 +644,15 @@ class RecallEvaluator:
             eval_recall_index = self.recall_ks.index(self.eval_recall_k)
             eval_recall_at_k = mean_recall[eval_recall_index]
 
-            knn_time_mean, knn_time_std = 0, 0
+            knn_time_mean, knn_time_std, knn_time_p50, knn_time_p95 = 0, 0, 0, 0
+            total_time = np.array(ann_times[warmup_iterations:]) + np.array(gather_times[warmup_iterations:])
             if len(knn_times) > 0:
                 knn_time_mean = np.mean(knn_times[warmup_iterations:])
-                knn_time_std = np.std(knn_times[warmup_iterations:])
+                knn_time_std  = np.std(knn_times[warmup_iterations:])
+                knn_time_p50  = np.percentile(knn_times[warmup_iterations:], 50)
+                knn_time_p95  = np.percentile(knn_times[warmup_iterations:], 95)
+                total_time += np.array(knn_times[warmup_iterations:])
+
 
             eval_result = dict(
                 n_ensembles   = self.mivf.n_ensembles,
@@ -462,13 +662,25 @@ class RecallEvaluator:
                 recall_at_k_mean    = eval_recall_at_k, 
                 candidate_size_mean = np.mean(candidate_sizes), 
                 candidate_size_std  = np.std(candidate_sizes), 
+                candidate_size_p50  = np.percentile(candidate_sizes, 50), 
                 candidate_size_p95  = np.percentile(candidate_sizes, 95), 
                 ann_time_mean       = np.mean(ann_times[warmup_iterations:]), 
                 ann_time_std        = np.std(ann_times[warmup_iterations:]), 
+                ann_time_p50        = np.percentile(ann_times[warmup_iterations:], 50), 
+                ann_time_p95        = np.percentile(ann_times[warmup_iterations:], 95), 
                 gather_time_mean    = np.mean(gather_times[warmup_iterations:]),
                 gather_time_std     = np.std(gather_times[warmup_iterations:]),
+                gather_time_p50     = np.percentile(gather_times[warmup_iterations:], 50), 
+                gather_time_p95     = np.percentile(gather_times[warmup_iterations:], 95), 
                 knn_time_mean       = knn_time_mean,
-                knn_time_std        = knn_time_std)
+                knn_time_std        = knn_time_std,
+                knn_time_p50        = knn_time_p50,
+                knn_time_p95        = knn_time_p95,
+                total_time_mean     = np.mean(total_time), 
+                total_time_std      = np.std(total_time), 
+                total_time_p50      = np.percentile(total_time, 50), 
+                total_time_p95      = np.percentile(total_time, 95), 
+            )
             all_eval_results.append(eval_result)
             print("Evaluation results: ", {k: f"{v:.8f}" if isinstance(v, float) else v for k, v in eval_result.items()})
 

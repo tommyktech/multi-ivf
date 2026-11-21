@@ -3,6 +3,12 @@ from multi_ivf import MultiIVF
 #############################
 # Helper functions
 #############################
+def knn(X, query, topk):
+    sc = X @ query
+    top = np.argpartition(sc, -topk)[-topk:]
+    order = np.argsort(-sc[top], kind="stable")
+    return sc[top][order][None, :], top[order][None, :]
+
 import shutil
 def print_side_by_side(left_title, left_lines, right_title, right_lines):
     term_width = shutil.get_terminal_size(fallback=(120, 30)).columns
@@ -56,12 +62,7 @@ n_ensembles = 5
 N = X_train.shape[0]
 n_clusters = int(N ** 0.5)
 
-mivf = MultiIVF(
-        n_clusters=n_clusters, 
-        n_ensembles=n_ensembles, 
-        gpu_id=0
-    )
-
+mivf = MultiIVF(n_clusters=n_clusters, n_ensembles=n_ensembles, gpu_id=0)
 mivf.train(X_train)
 
 # save model
@@ -72,7 +73,8 @@ mivf.save(output_path)
 # Assign mIVF labels
 #############################
 print("Assigning labels for train dataset...")
-assignments = mivf.assign(X_train)
+n_assignments = 5
+assignments = mivf.assign(X_train, n_assignments)
 
 
 #############################
@@ -81,10 +83,7 @@ assignments = mivf.assign(X_train)
 print("Search embeddings and evaluating MultiIVF model...")
 
 # Prepare index for ground truth
-import faiss
 dim = X_train.shape[1]
-index = faiss.IndexFlatIP(dim)
-index.add(X_train)
 
 # Search conditions
 top_k = 10
@@ -94,7 +93,7 @@ n_probe = 5
 recalls = []
 for i, query in enumerate(X_query):
     # Calculate ground truth
-    _, gt_idxs = index.search(query.reshape(1, -1), k=top_k)
+    _, gt_idxs = knn(X_train, query, top_k)
     gt_top_k_texts = [row["text"] for _, row in df_train.iloc[gt_idxs[0]].iterrows()]
 
     # ANN search
@@ -107,10 +106,8 @@ for i, query in enumerate(X_query):
 
     # Ranking with KNN
     candidate_idxs = np.array(list(candidate_idxs))
-    X_candidates = X_train[candidate_idxs]
-    sub_index = faiss.IndexFlatIP(dim)
-    sub_index.add(X_candidates)
-    _, search_idxs = sub_index.search(query.reshape(1, -1), k=top_k)
+    _, search_idxs = knn(X_train[candidate_idxs], query, top_k)
+
     preds_idxs = list(candidate_idxs[search_idxs[0]])
     preds_top_k_texts = [row["text"] for _, row in df_train.iloc[preds_idxs].iterrows()]
 
