@@ -120,7 +120,7 @@ python scripts/benchmarks/run_recall_evaluation.py \
   --max_probe 40 \
   --gpu_id 0 \
   --init_probe 35 \
-  --n_threads 1 \
+  --n_threads 1
 ```
 
 ### Evaluation
