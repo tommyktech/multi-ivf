@@ -83,7 +83,8 @@ The `n_probe` nearest centroids are selected in order of distance, and their cor
 <a name="toc-benchmarks"></a>
 ## <u>Benchmarks</u>
 
-See [Multi-IVF_Benchmark.md](https://multi-ivf-docs.pages.dev/Multi-IVF-Benchmark) for the detailed benchmark setup and results.
+See [Multi-IVF_Benchmark.md](https://multi-ivf-docs.pages.dev/Multi-IVF-Benchmark) ([日本語](https://multi-ivf-docs.pages.dev/Multi-IVF-Benchmark-ja))for the detailed benchmark setup and results.
+
 
 ### Benchmark Setup
 - **Target recall:** Recall@10 = 0.95, Recall@100 = 0.95
@@ -120,7 +121,7 @@ python scripts/benchmarks/run_recall_evaluation.py \
   --max_probe 40 \
   --gpu_id 0 \
   --init_probe 35 \
-  --n_threads 1 \
+  --n_threads 1
 ```
 
 ### Evaluation
@@ -249,8 +250,9 @@ for query in X_query:
 <a name="toc-plannedfeatures"></a>
 ## Planned Features
 
-* [ ] Learning-to-Rank–based ranking (inspired by https://arxiv.org/pdf/2404.11731)
-* [ ] Accelerating ANN Index Search
+* Learning-to-Rank–based routing approach (inspired by https://arxiv.org/pdf/2404.11731)
+	* [`Experiment Report`](https://multi-ivf-docs.pages.dev/LTR-experiment.html) ([日本語](https://multi-ivf-docs.pages.dev/LTR-experiment-ja.html))
+* ANN index search acceleration
 
 <a name="toc-references"></a>
 ## References
