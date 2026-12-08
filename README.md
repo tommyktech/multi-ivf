@@ -252,6 +252,7 @@ for query in X_query:
 
 * Learning-to-Rank–based routing approach (inspired by https://arxiv.org/pdf/2404.11731)
 	* [`Experiment Report`](https://multi-ivf-docs.pages.dev/LTR-experiment.html) ([日本語](https://multi-ivf-docs.pages.dev/LTR-experiment-ja.html))
+ 	* [`Experiment Code`](https://github/com/tommyktech/multi-ivf/scripts/benchmarks/LTR/linear.ipynb)
 * ANN index search acceleration
 
 <a name="toc-references"></a>
